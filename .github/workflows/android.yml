@@ -1,0 +1,108 @@
+name: אפליקציית אנדרואיד
+
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: android
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # מפתח החתימה לא נמצא במאגר הציבורי: הוא שמור בשרת ה-Apps Script של האתר, וניתן רק לריצה
+      # מאומתת של הקובץ הזה (טוקן OIDC של GitHub). בריצה הראשונה נוצר מפתח חדש ונשמר שם.
+      - name: מפתח חתימה
+        if: github.ref == 'refs/heads/main'
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, secrets, base64, urllib.request
+          API = 'https://script.google.com/macros/s/AKfycby5jNZaxEV3nthZrsF0QgEL8E-rc07TWh7jJg0hDpIPQUI1DqQvn2aQNQ9IQFOb2nP-/exec'
+          def tok():
+              r = urllib.request.Request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=shiurei-harav-binyamin',
+                                         headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              return json.load(urllib.request.urlopen(r))['value']
+          def call(**b):
+              b.update(action='signingKey', token=tok())
+              r = urllib.request.Request(API, data=json.dumps(b).encode(), headers={'Content-Type': 'text/plain;charset=utf-8'})
+              return json.load(urllib.request.urlopen(r, timeout=120))
+          ks_path = os.path.join(os.environ['RUNNER_TEMP'], 'rel.keystore')
+          j = call()
+          if not j.get('ok'): raise SystemExit('signing key: ' + str(j.get('error')))
+          if j.get('missing'):
+              pw = secrets.token_urlsafe(24)
+              print('::add-mask::' + pw)
+              subprocess.run(['keytool', '-genkeypair', '-keystore', ks_path, '-storetype', 'PKCS12', '-alias', 'shiurim', '-keyalg', 'RSA',
+                              '-keysize', '2048', '-validity', '10000', '-storepass', pw,
+                              '-dname', 'CN=Yair Avigad, O=Shiurei Harav Binyamin, C=IL'], check=True, capture_output=True)
+              ks = base64.b64encode(open(ks_path, 'rb').read()).decode()
+              s = call(ks=ks, pw=pw)
+              if not s.get('ok'): raise SystemExit('store key: ' + str(s.get('error')))
+              print('נוצר מפתח חתימה חדש ונשמר')
+          else:
+              pw = j['pw']; print('::add-mask::' + pw)
+              open(ks_path, 'wb').write(base64.b64decode(j['ks']))
+              print('מפתח החתימה נטען')
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'SIGN_STORE={ks_path}\nSIGN_STORE_PASSWORD={pw}\n')
+          PY
+
+      - name: Build
+        working-directory: android
+        run: |
+          gradle assembleRelease assembleDebug --no-daemon --stacktrace || (sleep 30 && gradle assembleRelease assembleDebug --no-daemon --stacktrace)
+          mkdir -p ../out
+          cp app/build/outputs/apk/debug/app-debug.apk ../out/shiurim-binyamin-debug.apk
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then cp app/build/outputs/apk/release/app-release.apk ../out/shiurim-binyamin.apk
+          else cp app/build/outputs/apk/release/app-release-unsigned.apk ../out/shiurim-binyamin-unsigned.apk; fi
+          rm -f "$SIGN_STORE"
+          ls -la ../out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiurim-apk
+          path: out/*.apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: pip install -q websocket-client
+
+      - name: Test on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash android/test/run-test.sh out/test out/shiurim-binyamin-debug.apk debug
+
+      - name: Publish build and test results to branch "android-build"
+        if: always()
+        run: |
+          mkdir -p /tmp/pub out && cp -r out/. /tmp/pub/ && cd /tmp/pub
+          echo "run ${{ github.run_number }} commit ${{ github.sha }}" > BUILD.txt
+          git init -q -b android-build && git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "Android build ${{ github.run_number }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}" android-build
