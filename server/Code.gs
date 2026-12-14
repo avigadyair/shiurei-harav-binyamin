@@ -125,27 +125,49 @@ function doGet(e) {
 
 /**
  * העלאה: גוף הבקשה JSON (Content-Type: text/plain כדי להימנע מ-CORS preflight)
- * { code, folderId, fileName, mime, data (base64) }
+ * { code, folderId, newFolder, title, fileName, mime, data (base64) }  – קובץ קטן, עובר דרך הסקריפט
+ * { action:'session', code, folderId, newFolder, title, fileName, mime, size } – קובץ גדול: מחזיר כתובת העלאה ישירה לדרייב
+ * { action:'finish', code, id } – אחרי העלאה ישירה: רושם את הקובץ באתר
+ * { action:'pending'|'replace'|'mark', token, ... } – לשירות הכיווץ (GitHub Actions, מזוהה בטוקן OIDC של GitHub)
  */
 function doPost(e) {
   try {
     const req = JSON.parse(e.postData.contents);
+    if (req.action === 'pending' || req.action === 'replace' || req.action === 'mark') return json_(compressApi_(req));
+    if (req.action === 'signingKey') return json_(signingKeyApi_(req));
+
     const uploader = checkCode_(req.code);
     if (!uploader) return json_({ ok: false, error: 'קוד העלאה שגוי' });
 
     if (req.action === 'checkCode') return json_({ ok: true, name: uploader });
+    if (req.action === 'finish') return json_(finishUpload_(req, uploader));
 
-    const folderId = req.folderId || ROOT_ID;
-    let folder = DriveApp.getFolderById(folderId);
-    if (!isInsideRoot_(folder)) return json_({ ok: false, error: 'תיקייה לא חוקית' });
-    if (req.newFolder) {
-      const name = String(req.newFolder).slice(0, 100);
-      const ex = folder.getFoldersByName(name);
-      folder = ex.hasNext() ? ex.next() : folder.createFolder(name);
+    const folder = targetFolder_(req);
+    if (!folder) return json_({ ok: false, error: 'תיקייה לא חוקית' });
+    const name = fileName_(req);
+
+    if (req.action === 'session') {
+      // יוצרים בדרייב "סשן העלאה", והדפדפן שולח את הקובץ ישירות אליו (בלי מגבלת הגודל של הסקריפט)
+      const r = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true', {
+        method: 'post',
+        contentType: 'application/json; charset=UTF-8',
+        headers: {
+          Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+          'X-Upload-Content-Type': req.mime || 'application/octet-stream',
+          'X-Upload-Content-Length': String(req.size || ''),
+          Origin: SITE_ORIGIN
+        },
+        payload: JSON.stringify({ name: name, parents: [folder.getId()], mimeType: req.mime || undefined,
+                                  description: 'הועלה דרך האפליקציה ע"י ' + uploader }),
+        muteHttpExceptions: true
+      });
+      const loc = r.getHeaders()['Location'] || r.getHeaders()['location'];
+      if (r.getResponseCode() !== 200 || !loc) return json_({ ok: false, error: 'לא ניתן לפתוח העלאה (' + r.getResponseCode() + ')' });
+      return json_({ ok: true, url: loc });
     }
 
     const bytes = Utilities.base64Decode(req.data);
-    const blob = Utilities.newBlob(bytes, req.mime || 'application/octet-stream', req.fileName);
+    const blob = Utilities.newBlob(bytes, req.mime || 'application/octet-stream', name);
     const file = folder.createFile(blob);
     file.setDescription('הועלה דרך האפליקציה ע"י ' + uploader);
     addToIndex_(file, folder);
@@ -153,6 +175,80 @@ function doPost(e) {
   } catch (err) {
     return json_({ ok: false, error: String(err) });
   }
+}
+
+const SITE_ORIGIN = 'https://avigadyair.github.io';
+
+function targetFolder_(req) {
+  let folder = DriveApp.getFolderById(req.folderId || ROOT_ID);
+  if (!isInsideRoot_(folder)) return null;
+  if (req.newFolder) {
+    const nf = String(req.newFolder).replace(/[\\/]/g, '-').trim().slice(0, 100);
+    if (nf) {
+      const ex = folder.getFoldersByName(nf);
+      folder = ex.hasNext() ? ex.next() : folder.createFolder(nf);
+    }
+  }
+  return folder;
+}
+
+// שם הקובץ בדרייב: שם השיעור שהוקלד + הסיומת המקורית, או שם הקובץ המקורי
+function fileName_(req) {
+  const orig = String(req.fileName || 'שיעור').slice(0, 200);
+  const title = String(req.title || '').replace(/[\\/]/g, '-').trim().slice(0, 180);
+  if (!title) return orig;
+  const m = orig.match(/\.[A-Za-z0-9]{2,5}$/);
+  return title + (m ? m[0].toLowerCase() : '');
+}
+
+function finishUpload_(req, uploader) {
+  const file = DriveApp.getFileById(String(req.id));
+  const parents = file.getParents();
+  if (!parents.hasNext()) return { ok: false, error: 'קובץ לא נמצא' };
+  const folder = parents.next();
+  if (!isInsideRoot_(folder)) return { ok: false, error: 'תיקייה לא חוקית' };
+  if (!file.getDescription()) file.setDescription('הועלה דרך האפליקציה ע"י ' + uploader);
+  addToIndex_(file, folder);
+  return { ok: true, id: file.getId() };
+}
+
+/* ---------- כיווץ: שירות שרץ ב-GitHub Actions מקבל רשימה, מכווץ, ומחזיר ---------- */
+
+// כיווץ רק לקבצים שנוצרו מהתאריך הזה (השיעורים הישנים נשארים כמו שהם)
+const COMPRESS_SINCE = '2026-12-14T00:00:00Z';
+
+function compressApi_(req) {
+  if (!verifyGithubOidc_(req.token, 'compress.yml')) return { ok: false, error: 'unauthorized' };
+  const index = JSON.parse(readIndex_());
+  const byId = {};
+  index.files.forEach(function (f) { byId[f.id] = f; });
+
+  if (req.action === 'pending') {
+    const out = [];
+    index.files.forEach(function (f) {
+      if ((f.type !== 'audio' && f.type !== 'video') || f.created < COMPRESS_SINCE) return;
+      const meta = Drive.Files.get(f.id, { fields: 'id,name,mimeType,size,modifiedTime,appProperties,trashed' });
+      if (meta.trashed || (meta.appProperties && meta.appProperties.shrunk === '1')) return;
+      out.push({ id: meta.id, name: meta.name, mimeType: meta.mimeType, size: Number(meta.size || 0), modifiedTime: meta.modifiedTime });
+    });
+    return { ok: true, files: out };
+  }
+
+  const f = byId[req.id];
+  if (!f) return { ok: false, error: 'not in site' };
+  const meta = Drive.Files.get(f.id, { fields: 'id,name,modifiedTime,appProperties,parents' });
+  const props = { shrunk: '1' };
+  if (req.action === 'mark') {
+    Drive.Files.update({ appProperties: props, modifiedTime: meta.modifiedTime }, f.id);
+    return { ok: true };
+  }
+  // replace: מחליפים את תוכן הקובץ במקום (אותו מזהה, אותו קישור)
+  props.origBytes = String(req.origBytes || '');
+  const blob = Utilities.newBlob(Utilities.base64Decode(req.data), req.mime, req.name);
+  Drive.Files.update({ name: req.name, mimeType: req.mime, appProperties: props, modifiedTime: meta.modifiedTime }, f.id, blob);
+  const file = DriveApp.getFileById(f.id);
+  addToIndex_(file, DriveApp.getFolderById(f.folderId));
+  return { ok: true };
 }
 
 function checkCode_(code) {
@@ -193,4 +289,76 @@ function setup() {
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('buildIndex').timeBased().everyHours(1).create();
   return buildIndex();
+}
+
+/* ---------- זיהוי שירות הכיווץ: טוקן OIDC חתום של GitHub Actions (בלי סיסמה משותפת) ---------- */
+
+const OIDC_ISS = 'https://token.actions.githubusercontent.com';
+const OIDC_AUD = 'shiurei-harav-binyamin';
+const OIDC_REPO = 'avigadyair/shiurei-harav-binyamin';
+
+function b64uBytes_(s) {
+  s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return Utilities.base64Decode(s);
+}
+function bytesToBig_(b) {
+  let h = '';
+  for (let i = 0; i < b.length; i++) h += ((b[i] + 256) % 256).toString(16).padStart(2, '0');
+  return BigInt('0x' + (h || '0'));
+}
+function modPow_(base, exp, mod) {
+  let r = 1n; base %= mod;
+  while (exp > 0n) { if (exp & 1n) r = r * base % mod; exp >>= 1n; base = base * base % mod; }
+  return r;
+}
+function githubJwks_() {
+  const cache = CacheService.getScriptCache();
+  const c = cache.get('gh-jwks');
+  if (c) return JSON.parse(c);
+  const j = JSON.parse(UrlFetchApp.fetch(OIDC_ISS + '/.well-known/jwks').getContentText());
+  cache.put('gh-jwks', JSON.stringify(j), 3600);
+  return j;
+}
+function verifyGithubOidc_(jwt, workflowFile) {
+  try {
+    const parts = String(jwt || '').split('.');
+    if (parts.length !== 3) return false;
+    const head = JSON.parse(Utilities.newBlob(b64uBytes_(parts[0])).getDataAsString());
+    const claims = JSON.parse(Utilities.newBlob(b64uBytes_(parts[1])).getDataAsString());
+    if (head.alg !== 'RS256') return false;
+    const key = githubJwks_().keys.filter(function (k) { return k.kid === head.kid; })[0];
+    if (!key) return false;
+    // RSA PKCS#1 v1.5 + SHA-256
+    const n = bytesToBig_(b64uBytes_(key.n)), e = bytesToBig_(b64uBytes_(key.e));
+    const m = modPow_(bytesToBig_(b64uBytes_(parts[2])), e, n);
+    const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, parts[0] + '.' + parts[1], Utilities.Charset.US_ASCII);
+    const k = (n.toString(16).length + 1) >> 1;
+    let dHex = '';
+    for (let i = 0; i < digest.length; i++) dHex += ((digest[i] + 256) % 256).toString(16).padStart(2, '0');
+    const T = '3031300d060960864801650304020105000420' + dHex;
+    const em = '0001' + 'ff'.repeat(k - 3 - T.length / 2) + '00' + T;
+    if (m.toString(16).padStart(k * 2, '0') !== em) return false;
+    const now = Date.now() / 1000;
+    return claims.iss === OIDC_ISS && claims.aud === OIDC_AUD && claims.repository === OIDC_REPO &&
+      claims.workflow_ref === OIDC_REPO + '/.github/workflows/' + workflowFile + '@refs/heads/main' && claims.exp > now && claims.nbf <= now + 60;
+  } catch (err) {
+    return false;
+  }
+}
+
+/* ---------- מפתח החתימה של אפליקציית האנדרואיד ----------
+ * נוצר פעם אחת בבנייה הראשונה ב-GitHub Actions ונשמר כאן (בהגדרות הסקריפט, בחשבון בעל התיקייה),
+ * עם עותק גיבוי פרטי בדרייב. רק ריצה מאומתת של android.yml במאגר יכולה לקבל אותו. */
+function signingKeyApi_(req) {
+  if (!verifyGithubOidc_(req.token, 'android.yml')) return { ok: false, error: 'unauthorized' };
+  const props = PropertiesService.getScriptProperties();
+  const ks = props.getProperty('ANDROID_KS'), pw = props.getProperty('ANDROID_KS_PW');
+  if (ks && pw) return { ok: true, ks: ks, pw: pw };
+  if (!req.ks || !req.pw) return { ok: true, missing: true };
+  props.setProperties({ ANDROID_KS: String(req.ks), ANDROID_KS_PW: String(req.pw) });
+  DriveApp.createFile('גיבוי מפתח חתימה - אפליקציית שיעורי הרב דוד בנימין.txt',
+    'מפתח החתימה של אפליקציית האנדרואיד (לא לשתף!). בלעדיו אי אפשר לעדכן את האפליקציה בלי להסיר אותה.\n' +
+    'alias: shiurim\npassword: ' + req.pw + '\nkeystore (PKCS12, base64):\n' + req.ks, 'text/plain');
+  return { ok: true, stored: true };
 }

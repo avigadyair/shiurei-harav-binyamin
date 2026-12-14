@@ -1,0 +1,39 @@
+name: כיווץ שיעורים בדרייב
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'   # כל רבע שעה
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'רק לבדוק, בלי להחליף קבצים'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: compress
+  cancel-in-progress: false
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: יש מה לכווץ?
+        id: chk
+        run: |
+          pip install -q requests
+          n=$(python -c "import os,sys;sys.path.insert(0,'tools');os.environ.setdefault('DRY_RUN','');import compress;print(len(compress.call({'action':'pending'})['files']))")
+          echo "pending=$n"; echo "n=$n" >> "$GITHUB_OUTPUT"
+      - if: steps.chk.outputs.n != '0'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+      - if: steps.chk.outputs.n != '0'
+        run: python tools/compress.py
+        env:
+          PYTHONUNBUFFERED: "1"
+          DRY_RUN: ${{ inputs.dry_run }}

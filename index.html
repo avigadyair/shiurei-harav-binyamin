@@ -182,7 +182,10 @@ progress{width:100%;height:10px;margin-top:10px}
 <input id="newf" placeholder="למשל: תשפ״ז">
 <label for="file">קבצים (שמע, PDF, וידאו)</label>
 <input id="file" type="file" multiple accept="audio/*,video/*,application/pdf" required>
-<div class="hint">עד 35MB לקובץ. השם שיוצג באתר הוא שם הקובץ, אז כדאי לתת שם ברור: נושא, מקום ותאריך.</div>
+<label for="ttl">שם השיעור</label>
+<input id="ttl" placeholder="למשל: אורות התשובה פרק ג – כסלו תשפ״ז" maxlength="180">
+<div class="hint" id="ttlHint">זה השם שיופיע באתר ובדרייב. אם משאירים ריק – נשאר שם הקובץ.</div>
+<div class="hint">השיעור נשמר בתיקייה שנבחרה בדרייב ומופיע באתר מיד. קבצי שמע ווידאו מכווצים אוטומטית תוך כרבע שעה, בלי פגיעה נשמעת באיכות.</div>
 <progress id="prog" value="0" max="100" hidden></progress>
 <div class="msg" id="upMsg"></div>
 <div class="row"><button type="submit" class="go" id="upGo">העלאה</button><button type="button" class="no" id="upClose">סגירה</button></div>
@@ -398,21 +401,37 @@ $('openUp').addEventListener('click',()=>{fillFolders();$('code').value=store.ge
 $('upClose').addEventListener('click',()=>$('up').close());
 const b64=file=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(',')[1]);r.onerror=no;r.readAsDataURL(file)});
 function post(body,onp){return new Promise((ok,no)=>{const x=new XMLHttpRequest();x.open('POST',API);x.setRequestHeader('Content-Type','text/plain;charset=utf-8');x.upload.onprogress=e=>e.lengthComputable&&onp&&onp(e.loaded/e.total);x.onload=()=>{try{ok(JSON.parse(x.responseText))}catch(e){no(new Error('תשובה לא צפויה מהשרת'))}};x.onerror=()=>no(new Error('שגיאת רשת'));x.send(JSON.stringify(body))})}
+const BIG=30*1048576;
+// קובץ גדול: הדפדפן שולח אותו ישירות לדרייב, בחלקים, עם התקדמות
+function putBig(url,file,onp){return new Promise((ok,no)=>{const x=new XMLHttpRequest();x.open('PUT',url);x.upload.onprogress=e=>e.lengthComputable&&onp&&onp(e.loaded/e.total);
+  x.onload=()=>{if(x.status!==200&&x.status!==201)return no(new Error('ההעלאה לדרייב נכשלה ('+x.status+')'));try{ok(JSON.parse(x.responseText))}catch(e){no(new Error('תשובה לא צפויה מהדרייב'))}};
+  x.onerror=()=>no(new Error('שגיאת רשת'));x.send(file)})}
+$('file').addEventListener('change',()=>{const n=$('file').files.length;$('ttlHint').textContent=n>1?'בכמה קבצים יחד, כל אחד יקבל את השם עם מספר (1, 2, 3…). אם משאירים ריק – נשאר שם הקובץ.':'זה השם שיופיע באתר ובדרייב. אם משאירים ריק – נשאר שם הקובץ.'});
 $('upForm').addEventListener('submit',async e=>{
   e.preventDefault();
   const files=[...$('file').files],msg=$('upMsg'),pr=$('prog');
-  if(files.some(f=>f.size>35*1048576)){msg.textContent='יש קובץ גדול מ־35MB. צריך לכווץ אותו או להעלות ישירות לדרייב.';return}
+  if(files.some(f=>f.size>2000*1048576)){msg.textContent='יש קובץ גדול מ־2GB. אי אפשר להעלות אותו מכאן.';return}
   store.set('code',$('code').value);
   $('upGo').disabled=true;pr.hidden=false;
+  const code=$('code').value,ttl=$('ttl').value.trim();
   try{
-    const chk=await post({action:'checkCode',code:$('code').value});
+    const chk=await post({action:'checkCode',code});
     if(!chk.ok)throw new Error(chk.error);
+    let folderId=$('folder').value;const newFolder=$('newf').value.trim();
     for(let i=0;i<files.length;i++){
       const f=files[i];msg.textContent='מעלה '+(i+1)+' מתוך '+files.length+': '+f.name;pr.value=0;
-      const r=await post({code:$('code').value,folderId:$('folder').value,newFolder:$('newf').value.trim(),fileName:f.name,mime:f.type,data:await b64(f)},p=>pr.value=p*100);
+      const meta={code,folderId,newFolder,title:ttl&&files.length>1?ttl+' '+(i+1):ttl,fileName:f.name,mime:f.type||'application/octet-stream'};
+      let r;
+      if(f.size>BIG){
+        const s=await post(Object.assign({action:'session',size:f.size},meta));
+        if(!s.ok)throw new Error(s.error);
+        const d=await putBig(s.url,f,p=>pr.value=p*100);
+        msg.textContent='רושם באתר…';
+        r=await post({action:'finish',code,id:d.id});
+      }else r=await post(Object.assign({data:await b64(f)},meta),p=>pr.value=p*100);
       if(!r.ok)throw new Error(r.error);
     }
-    msg.textContent='הועלה בהצלחה ✓ הרשימה מתעדכנת…';$('file').value='';$('newf').value='';
+    msg.textContent='הועלה בהצלחה ✓ הרשימה מתעדכנת…';$('file').value='';$('newf').value='';$('ttl').value='';
     load();
   }catch(err){msg.textContent='שגיאה: '+err.message}
   finally{$('upGo').disabled=false;pr.hidden=true}
