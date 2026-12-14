@@ -307,9 +307,11 @@ function bytesToBig_(b) {
   for (let i = 0; i < b.length; i++) h += ((b[i] + 256) % 256).toString(16).padStart(2, '0');
   return BigInt('0x' + (h || '0'));
 }
+// בלי ליטרלים של BigInt (1n), שהעורך של Apps Script לא מכיר
 function modPow_(base, exp, mod) {
-  let r = 1n; base %= mod;
-  while (exp > 0n) { if (exp & 1n) r = r * base % mod; exp >>= 1n; base = base * base % mod; }
+  const ZERO = BigInt(0), ONE = BigInt(1);
+  let r = ONE; base %= mod;
+  while (exp > ZERO) { if ((exp & ONE) === ONE) r = r * base % mod; exp >>= ONE; base = base * base % mod; }
   return r;
 }
 function githubJwks_() {
